@@ -1,5 +1,5 @@
-// AegisMobile Ultimate v3.6 (PERISAI Standard) - Hardened Offline-First Service Worker
-const CACHE_NAME = 'aegis-ultimate-v3.6-doh';
+// AegisMobile Ultimate v3.7 (PERISAI Standard) - Hardened Offline-First Service Worker
+const CACHE_NAME = 'aegis-ultimate-v3.7-perisai';
 const ASSETS = [
   './',
   './index.html',

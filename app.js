@@ -515,19 +515,23 @@ document.addEventListener('DOMContentLoaded', () => {
     let extractedText = '';
     let zipBombBlocked = false;
 
-    // 1. Scan ZIP Central Directory (0x02014b50) from tail to resolve real compSize when Bit-3 is set
+    // 1. Scan ZIP Central Directory (0x02014b50) from tail to resolve real compSize & check 100:1 Zip-Bomb ratio
     const cdScanStart = Math.max(0, uint8.length - 512 * 1024);
     for (let pos = cdScanStart; pos <= uint8.length - 46; pos++) {
       if (view.getUint32(pos, true) !== 0x02014b50) continue;
       const compression = view.getUint16(pos + 10, true);
       const compSize = view.getUint32(pos + 20, true);
+      const uncompSize = view.getUint32(pos + 24, true);
       const fileNameLen = view.getUint16(pos + 28, true);
       const extraLen = view.getUint16(pos + 30, true);
       const commentLen = view.getUint16(pos + 32, true);
       const localHeaderOffset = view.getUint32(pos + 42, true);
+      if (uncompSize !== 0xffffffff && uncompSize > 10 * 1024 * 1024 && compSize > 0 && uncompSize / compSize > 100) {
+        zipBombBlocked = true;
+      }
       if (fileNameLen > 0 && fileNameLen <= 512 && pos + 46 + fileNameLen <= uint8.length) {
         const name = new TextDecoder('utf-8', { fatal: false }).decode(uint8.subarray(pos + 46, pos + 46 + fileNameLen));
-        cdMeta.set(localHeaderOffset, { name, compression, compSize });
+        cdMeta.set(localHeaderOffset, { name, compression, compSize, uncompSize });
         pos += 45 + fileNameLen + extraLen + commentLen;
       }
     }
@@ -544,6 +548,7 @@ document.addEventListener('DOMContentLoaded', () => {
       const cd = cdMeta.get(offset);
       const compression = view.getUint16(offset + 8, true) || (cd ? cd.compression : 0);
       const compSize = view.getUint32(offset + 18, true) || (cd ? cd.compSize : 0);
+      const uncompSize = view.getUint32(offset + 22, true) || (cd ? cd.uncompSize : 0);
       const fileNameLen = view.getUint16(offset + 26, true);
       const extraLen = view.getUint16(offset + 28, true);
 
@@ -555,6 +560,11 @@ document.addEventListener('DOMContentLoaded', () => {
       const nameBytes = uint8.subarray(offset + 30, offset + 30 + fileNameLen);
       const fileName = new TextDecoder('utf-8', { fatal: false }).decode(nameBytes);
       entries.push(fileName);
+
+      if (uncompSize !== 0xffffffff && uncompSize > 10 * 1024 * 1024 && compSize > 0 && uncompSize / compSize > 100) {
+        zipBombBlocked = true;
+        break;
+      }
 
       const dataStart = offset + 30 + fileNameLen + extraLen;
       const fallbackLen = compSize > 0 ? compSize : Math.min(256 * 1024, Math.max(0, uint8.length - dataStart));
@@ -593,6 +603,11 @@ document.addEventListener('DOMContentLoaded', () => {
       if (!file) return;
 
       apkLogBox.style.display = 'block';
+      const MAX_INSPECT_FILE_BYTES = 128 * 1024 * 1024;
+      if (file.size > MAX_INSPECT_FILE_BYTES) {
+        apkLogBox.innerHTML = `<div class="log-item" style="color:#f59e0b; font-weight:700;">⚠️ Saiz fail <strong>${escapeHtml(file.name)}</strong> (${(file.size / (1024 * 1024)).toFixed(1)} MB) melebihi had selamat pelayar mudah alih (128 MB) untuk mengelak ranap memori (OOM).</div>`;
+        return;
+      }
       apkLogBox.innerHTML = `<div class="log-item">⏳ Membedah struktur binari <strong>${escapeHtml(file.name)}</strong> (${(file.size / 1024).toFixed(1)} KB)...</div>`;
 
       try {
@@ -614,6 +629,12 @@ document.addEventListener('DOMContentLoaded', () => {
             magicType = 'Dokumen PDF (%PDF)';
           } else if (uint8[0] === 0x64 && uint8[1] === 0x65 && uint8[2] === 0x78 && uint8[3] === 0x0a) {
             magicType = 'Dalvik Executable (DEX)';
+          } else if (
+            uint8.length >= 8 &&
+            uint8[0] === 0x4c && uint8[1] === 0x00 && uint8[2] === 0x00 && uint8[3] === 0x00 &&
+            uint8[4] === 0x01 && uint8[5] === 0x14 && uint8[6] === 0x02 && uint8[7] === 0x00
+          ) {
+            magicType = 'Pintasan Windows Shell Link (.LNK)';
           }
         }
 
@@ -621,13 +642,22 @@ document.addEventListener('DOMContentLoaded', () => {
         let riskScore = 0;
 
         // 2. Extension vs Magic Bytes Mismatch & Double Extension Check
-        if (/\.(pdf|doc|docx|jpg|jpeg|png|txt)\.(apk|exe|scr|bat|sh)$/i.test(file.name)) {
+        if (/\.(pdf|doc|docx|jpg|jpeg|png|txt)\.(apk|exe|scr|bat|sh|lnk)$/i.test(file.name)) {
           riskScore += 75;
-          findings.push('🚨 PENYAMARAN BERGANDA: Fail menyamar sebagai dokumen/gambar tetapi berekstensi boleh laku (.apk/.exe)!');
+          findings.push('🚨 PENYAMARAN BERGANDA: Fail menyamar sebagai dokumen/gambar tetapi berekstensi boleh laku (.apk/.exe/.lnk)!');
         }
-        if (/\.(pdf|jpg|png|doc)$/i.test(file.name) && (magicType.includes('APK') || magicType.includes('EXE') || magicType.includes('ELF'))) {
+        if (/\.(pdf|jpg|png|doc)$/i.test(file.name) && (magicType.includes('APK') || magicType.includes('EXE') || magicType.includes('ELF') || magicType.includes('.LNK'))) {
           riskScore += 85;
           findings.push(`🚨 MAGIC BYTES PALSU: Nama fail ialah dokumen/imej tetapi isi sebenar ialah ${magicType}!`);
+        }
+
+        // 2B. Windows .LNK Hidden Command Execution Inspection (ASCII + UTF-16LE)
+        if (magicType.includes('.LNK') || /\.lnk$/i.test(file.name)) {
+          const lnkText = extractBinaryStrings(uint8, 4);
+          if (/(powershell|-enc|encodedcommand|frombase64string|cmd\.exe|mshta|rundll32|regsvr32|certutil|bitsadmin|curl\s|http:\/\/|https:\/\/)/i.test(lnkText)) {
+            riskScore += 85;
+            findings.push('🛑 DROPPER PINTASAN .LNK BERBAHAYA: Mengandungi arahan baris perintah tersembunyi!');
+          }
         }
 
         // 3. High Entropy Check (Encrypted / Packed Dropper)
@@ -648,6 +678,10 @@ document.addEventListener('DOMContentLoaded', () => {
           if (entries.some((en) => /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(en))) {
             riskScore += 75;
             findings.push('🚨 ARCHIVE SLIP (..): Entri ZIP mengandungi traversal direktori!');
+          }
+          if (entries.some((en) => /\.lnk$/i.test(en))) {
+            riskScore += 55;
+            findings.push('🚨 PINTASAN .LNK DALAM ZIP: Arkib mengandungi fail pintasan Windows mencurigakan!');
           }
           const upperText = extractedText.toUpperCase();
 
@@ -759,38 +793,42 @@ document.addEventListener('DOMContentLoaded', () => {
   const phishLogBox = document.getElementById('phishLogBox');
 
   const OFFICIAL_BRANDS = [
-    { kw: 'maybank', official: ['maybank2u.com.my', 'maybank.com'] },
-    { kw: 'm2u', official: ['maybank2u.com.my', 'maybank.com'] },
-    { kw: 'cimb', official: ['cimbclicks.com.my', 'cimb.com.my', 'cimb.com'] },
-    { kw: 'pbebank', official: ['pbebank.com'] },
-    { kw: 'publicbank', official: ['pbebank.com'] },
-    { kw: 'hlb', official: ['hlb.com.my'] },
-    { kw: 'hongleong', official: ['hlb.com.my'] },
+    { kw: 'maybank', official: ['maybank2u.com.my', 'maybank.com', 'maybank.com.my'] },
+    { kw: 'm2u', boundaryOnly: true, official: ['maybank2u.com.my', 'maybank.com', 'maybank.com.my'] },
+    { kw: 'cimbclicks', official: ['cimbclicks.com.my', 'cimb.com.my', 'cimb.com'] },
+    { kw: 'cimb', boundaryOnly: true, official: ['cimbclicks.com.my', 'cimb.com.my', 'cimb.com'] },
+    { kw: 'pbebank', official: ['pbebank.com', 'publicbank.com.my'] },
+    { kw: 'publicbank', official: ['pbebank.com', 'publicbank.com.my'] },
+    { kw: 'hlb', boundaryOnly: true, official: ['hlb.com.my', 'hongleongconnect.my'] },
+    { kw: 'hongleong', official: ['hlb.com.my', 'hongleongconnect.my'] },
     { kw: 'ambank', official: ['ambank.com.my', 'ambankgroup.com'] },
-    { kw: 'bsn', official: ['mybsn.com.my', 'bsn.com.my'] },
+    { kw: 'bsn', boundaryOnly: true, official: ['mybsn.com.my', 'bsn.com.my'] },
+    { kw: 'mybsn', official: ['mybsn.com.my', 'bsn.com.my'] },
     { kw: 'bankrakyat', official: ['irakyat.com.my', 'bankrakyat.com.my'] },
-    { kw: 'touchngo', official: ['touchngo.com.my'] },
-    { kw: 'tngdigital', official: ['tngdigital.com.my'] },
+    { kw: 'irakyat', official: ['irakyat.com.my', 'bankrakyat.com.my'] },
+    { kw: 'touchngo', official: ['touchngo.com.my', 'tngdigital.com.my'] },
+    { kw: 'tngdigital', official: ['tngdigital.com.my', 'touchngo.com.my'] },
     { kw: 'tng-ewallet', official: ['touchngo.com.my', 'tngdigital.com.my'] },
-    { kw: 'lhdn', official: ['hasil.gov.my'] },
+    { kw: 'lhdn', boundaryOnly: true, official: ['hasil.gov.my', 'mytax.hasil.gov.my'] },
     { kw: 'mysejahtera', official: ['mysejahtera.malaysia.gov.my'] },
-    { kw: 'kwsp', official: ['kwsp.gov.my'] },
-    { kw: 'bankislam', official: ['bankislam.com', 'bankislam.biz'] },
-    { kw: 'rhb', official: ['rhbgroup.com'] },
+    { kw: 'kwsp', boundaryOnly: true, official: ['kwsp.gov.my'] },
+    { kw: 'bankislam', official: ['bankislam.com', 'bankislam.biz', 'bankislam.com.my'] },
+    { kw: 'rhb', boundaryOnly: true, official: ['rhbgroup.com', 'rhb.com.my'] },
     { kw: 'poslaju', official: ['pos.com.my'] },
-    { kw: 'jpj', official: ['jpj.gov.my'] },
-    { kw: 'pdrm', official: ['rmp.gov.my'] },
-    { kw: 'padu', official: ['padu.gov.my'] },
+    { kw: 'jpj', boundaryOnly: true, official: ['jpj.gov.my', 'myjpj.gov.my'] },
+    { kw: 'myjpj', official: ['jpj.gov.my', 'myjpj.gov.my'] },
+    { kw: 'pdrm', boundaryOnly: true, official: ['rmp.gov.my'] },
+    { kw: 'padu', boundaryOnly: true, official: ['padu.gov.my'] },
     { kw: 'thijari', official: ['thijari.com.my', 'tabunghaji.gov.my'] },
     { kw: 'tabunghaji', official: ['thijari.com.my', 'tabunghaji.gov.my'] },
-    { kw: 'asnb', official: ['myasnb.com.my', 'asnb.com.my'] },
+    { kw: 'asnb', boundaryOnly: true, official: ['myasnb.com.my', 'asnb.com.my'] },
     { kw: 'myasnb', official: ['myasnb.com.my', 'asnb.com.my'] },
-    { kw: 'bnm', official: ['bnm.gov.my'] },
+    { kw: 'bnm', boundaryOnly: true, official: ['bnm.gov.my'] },
     { kw: 'banknegara', official: ['bnm.gov.my'] },
     { kw: 'mytnb', official: ['mytnb.com.my', 'tnb.com.my'] },
-    { kw: 'ptptn', official: ['ptptn.gov.my'] },
-    { kw: 'sspn', official: ['ptptn.gov.my'] },
-    { kw: 'shopeepay', official: ['shopee.com.my'] },
+    { kw: 'ptptn', boundaryOnly: true, official: ['ptptn.gov.my'] },
+    { kw: 'sspn', boundaryOnly: true, official: ['ptptn.gov.my'] },
+    { kw: 'shopeepay', official: ['shopee.com.my', 'shopee.com'] },
     { kw: 'grabpay', official: ['grab.com'] },
     { kw: 'myboost', official: ['myboost.co', 'myboost.com.my'] }
   ];
@@ -801,6 +839,56 @@ document.addEventListener('DOMContentLoaded', () => {
 
   function normalizeLeetspeak(str) {
     return String(str || '').toLowerCase().replace(/0/g, 'o').replace(/1/g, 'i').replace(/3/g, 'e').replace(/4/g, 'a').replace(/5/g, 's');
+  }
+
+  function matchesBrandImpersonation(hostname) {
+    const cleanHost = String(hostname || '').toLowerCase().replace(/\.$/, '');
+    if (!cleanHost) return [];
+    const deLeet = normalizeLeetspeak(cleanHost);
+    const deLeetFlat = normalizeLeetspeak(cleanHost.replace(/-/g, ''));
+    const hostTokens = deLeet.split(/[.-]+/).filter(Boolean);
+    const matches = [];
+    const seenPrimary = new Set();
+
+    for (const b of OFFICIAL_BRANDS) {
+      const matched = b.boundaryOnly
+        ? hostTokens.includes(b.kw)
+        : (cleanHost.includes(b.kw) || deLeetFlat.includes(b.kw));
+      if (!matched) continue;
+      if (b.official.some((off) => cleanHost === off || cleanHost.endsWith('.' + off))) continue;
+      if (seenPrimary.has(b.official[0])) continue;
+      seenPrimary.add(b.official[0]);
+      matches.push(b);
+    }
+    return matches;
+  }
+
+  function buildDnsWireQueryBase64Url(hostname) {
+    const clean = String(hostname || '').trim().toLowerCase().replace(/\.$/, '');
+    if (!clean || clean.length > 253 || /[^\x00-\x7F]/.test(clean)) return null;
+    const labels = clean.split('.');
+    const bytes = [0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+    for (const label of labels) {
+      if (!label || label.length > 63) return null;
+      bytes.push(label.length);
+      for (let i = 0; i < label.length; i++) {
+        bytes.push(label.charCodeAt(i));
+      }
+    }
+    bytes.push(0x00, 0x00, 0x01, 0x00, 0x01);
+    let bin = '';
+    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  }
+
+  async function fetchWithTimeout(url, options, timeoutMs = 4500) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      return await fetch(url, { ...options, signal: controller.signal });
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   async function inspectUrlWithDoh(rawInput, targetBox) {
@@ -863,12 +951,10 @@ document.addEventListener('DOMContentLoaded', () => {
         reasons.push('🚨 PERANGKAP REDIRECT (@): URL menyembunyikan destinasi sebenar selepas simbol @.');
       }
 
-      // 4. Malaysian Institution Impersonation Heuristic (with Leetspeak normalization)
-      OFFICIAL_BRANDS.forEach((b) => {
-        if ((host.includes(b.kw) || deLeetHost.includes(b.kw)) && !b.official.some((off) => host === off || host.endsWith('.' + off))) {
-          riskScore += 80;
-          reasons.push(`🛑 PENYAMARAN JENAMA: Domain menyerupai "${b.kw.toUpperCase()}" tetapi BUKAN domain rasmi (${b.official[0]})!`);
-        }
+      // 4. Malaysian Institution Impersonation Heuristic (boundary-aware + deduplicated)
+      matchesBrandImpersonation(host).forEach((b) => {
+        riskScore += 80;
+        reasons.push(`🛑 PENYAMARAN JENAMA: Domain menyerupai "${b.kw.toUpperCase()}" tetapi BUKAN domain rasmi (${b.official[0]})!`);
       });
 
       // 5. Direct Malware / Sideload Dropper Download (.apk, .xapk, .apks, .exe, .scr, .bat, .dex, .html, .svg)
@@ -928,25 +1014,70 @@ document.addEventListener('DOMContentLoaded', () => {
       let dohInfo = 'Luar talian (Semakan heuristik tempatan sahaja)';
       if (isPrivateOrLocalHost(host)) {
         dohInfo = 'Hos Tempatan / LAN (Dilindungi — tidak dihantar ke DoH awam)';
-      } else if (navigator.onLine) {
-        try {
-          const dohRes = await fetch(`https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(host)}&type=A`, {
-            headers: { Accept: 'application/dns-json' }
-          });
-          if (dohRes.ok) {
-            const dohJson = await dohRes.json();
-            if (dohJson.Status === 3) {
-              riskScore += 40;
-              dohInfo = 'NXDOMAIN (Domain tidak wujud / telah dimatikan)';
-              reasons.push('⚠️ Rekod DNS menunjukkan domain ini telah digantung atau tidak wujud (NXDOMAIN).');
-            } else if (dohJson.Answer && dohJson.Answer.length > 0) {
-              const ips = dohJson.Answer.map((a) => a.data).join(', ');
-              dohInfo = `Aktif (${ips})`;
-            } else {
-              dohInfo = `Status DNS: ${dohJson.Status}`;
-            }
+      } else {
+        const wireB64 = buildDnsWireQueryBase64Url(host);
+        const queryCloudflare = async () => {
+          const cfUrls = [
+            `https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(host)}&type=A`,
+            `https://1.1.1.1/dns-query?name=${encodeURIComponent(host)}&type=A`
+          ];
+          for (const url of cfUrls) {
+            try {
+              const res = await fetchWithTimeout(url, {
+                headers: { Accept: 'application/dns-json' },
+                cache: 'no-store',
+                mode: 'cors'
+              }, 4500);
+              if (res.ok) return await res.json();
+            } catch (_) {}
           }
-        } catch (_) {}
+          return null;
+        };
+
+        const queryQuad9 = async () => {
+          if (!wireB64) return null;
+          try {
+            const res = await fetchWithTimeout(`https://dns.quad9.net/dns-query?dns=${wireB64}`, {
+              headers: { Accept: 'application/dns-message' },
+              cache: 'no-store',
+              mode: 'cors'
+            }, 4500);
+            if (!res.ok) return null;
+            const buf = await res.arrayBuffer();
+            const q9Bytes = new Uint8Array(buf);
+            if (q9Bytes.length < 12) return null;
+            return {
+              rcode: q9Bytes[3] & 0x0f,
+              ancount: (q9Bytes[6] << 8) | q9Bytes[7]
+            };
+          } catch (_) {
+            return null;
+          }
+        };
+
+        const [cfJson, q9Res] = await Promise.all([queryCloudflare(), queryQuad9()]);
+        const ips = cfJson && Array.isArray(cfJson.Answer) && cfJson.Answer.length > 0
+          ? cfJson.Answer.map((a) => a.data).join(', ')
+          : '';
+
+        if (cfJson && cfJson.Status === 0 && ips && q9Res && q9Res.rcode === 3 && q9Res.ancount === 0) {
+          riskScore += 85;
+          dohInfo = `DISEKAT oleh Quad9 9.9.9.9 (IP asal: ${ips})`;
+          reasons.push('🛑 DISEKAT QUAD9 THREAT INTEL (9.9.9.9): Domain aktif ini disenaraihitamkan sebagai Malware / Phishing / C2!');
+        } else if (cfJson && cfJson.Status === 3) {
+          riskScore += 40;
+          dohInfo = 'NXDOMAIN (Domain tidak wujud / telah dimatikan)';
+          reasons.push('⚠️ Rekod DNS menunjukkan domain ini telah digantung atau tidak wujud (NXDOMAIN).');
+        } else if (ips) {
+          const q9Note = q9Res ? (q9Res.rcode === 0 ? ' • Quad9: Bersih' : ` • Quad9: RCODE ${q9Res.rcode}`) : '';
+          dohInfo = `Aktif (${ips})${q9Note}`;
+        } else if (cfJson) {
+          dohInfo = `Status DNS: ${cfJson.Status}`;
+        } else if (q9Res && q9Res.rcode === 3 && q9Res.ancount === 0) {
+          riskScore += 55;
+          dohInfo = 'Quad9 Threat-Block: NXDOMAIN / Disekat';
+          reasons.push('⚠️ Rekod Quad9 Threat-Block mengembalikan NXDOMAIN (tidak wujud atau disekat).');
+        }
       }
 
       riskScore = Math.min(riskScore, 100);
@@ -973,9 +1104,36 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
 
+  function wireClipboardPasteAndScan(buttonEl, inputEl, onScan) {
+    if (!buttonEl) return;
+    buttonEl.addEventListener('click', async () => {
+      try {
+        if (!navigator.clipboard || !navigator.clipboard.readText) {
+          alert('Pelayar tidak membenarkan bacaan papan klip automatik. Sila tampal secara manual.');
+          return;
+        }
+        const clip = (await navigator.clipboard.readText() || '').trim();
+        if (!clip) {
+          alert('Papan klip kosong.');
+          return;
+        }
+        if (inputEl) inputEl.value = clip;
+        onScan(clip);
+      } catch (_) {
+        alert('Akses papan klip ditolak pelayar. Sila tampal secara manual.');
+      }
+    });
+  }
+
   if (btnCheckPhish) {
     btnCheckPhish.addEventListener('click', () => inspectUrlWithDoh(phishInput.value, phishLogBox));
   }
+
+  wireClipboardPasteAndScan(
+    document.getElementById('btnPastePhish'),
+    phishInput,
+    (clip) => inspectUrlWithDoh(clip, phishLogBox)
+  );
 
   // ========================================================
   // 8. Live Malicious QR Code Scanner (Camera & Image File)
@@ -1130,11 +1288,9 @@ document.addEventListener('DOMContentLoaded', () => {
         if (isKnownMaliciousDomain(cleanHost) || /\.(xyz|top|tk|click|buzz|icu|vip|sbs)$/i.test(cleanHost)) {
           urlBonus += 45;
         }
-        OFFICIAL_BRANDS.forEach((b) => {
-          if (cleanHost.includes(b.kw) && !b.official.some((off) => cleanHost === off || cleanHost.endsWith('.' + off))) {
-            urlBonus += 60;
-          }
-        });
+        if (matchesBrandImpersonation(cleanHost).length > 0) {
+          urlBonus += 60;
+        }
       });
 
       const risk = Math.min(100, detected.length * 30 + urlBonus);
@@ -1168,6 +1324,12 @@ document.addEventListener('DOMContentLoaded', () => {
       `;
     });
   }
+
+  wireClipboardPasteAndScan(
+    document.getElementById('btnPasteSms'),
+    smsInput,
+    () => { if (btnCheckSms) btnCheckSms.click(); }
+  );
 
   // ========================================================
   // 10. K-Anonymity Breach Checker & Cryptographic Password Gen
@@ -1403,7 +1565,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (window.caches) {
           const keys = await caches.keys();
           for (const key of keys) {
-            if (key !== 'aegis-ultimate-v3.6-doh') {
+            if (key !== 'aegis-ultimate-v3.7-perisai') {
               await caches.delete(key);
               deletedCaches++;
             } else {

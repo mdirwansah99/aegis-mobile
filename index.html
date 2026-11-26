@@ -149,7 +149,10 @@
         </div>
         <p class="card-desc">Semak pautan mencurigakan terhadap Bloom Filter tempatan, serangan homograf Unicode (`xn--`), entropi subdomain, dan pengesahan langsung DNS-over-HTTPS (Quad9 Threat Block).</p>
         <input type="text" class="input-field" id="phishInput" placeholder="Tampal URL (cth: https://maybank2u-verify.top atau bit.ly/...)">
-        <button class="btn-action" id="btnCheckPhish">Imbas URL & Semak Rekod DNS-over-HTTPS</button>
+        <div style="display:flex; gap:8px;">
+          <button class="btn-action" id="btnCheckPhish" style="flex:2;">Imbas URL &amp; DoH</button>
+          <button class="btn-action" id="btnPastePhish" style="flex:1;">📋 Tampal &amp; Imbas</button>
+        </div>
         <div class="log-box" id="phishLogBox"></div>
       </div>
 
@@ -174,7 +177,10 @@
         <h3 class="card-title">💬 Penganalisis Skrip Scam SMS / WhatsApp</h3>
         <p class="card-desc">Kesan manipulasi psikologi (LHDN, Polis/JPJ, Bungkusan, TNG, pancingan OTP/TAC) dan ekstrak semua URL tersembunyi secara automatik.</p>
         <textarea class="input-field" id="smsInput" rows="3" placeholder="Tampal teks mesej mencurigakan di sini..."></textarea>
-        <button class="btn-action" id="btnCheckSms">Analisis Mesej & Ekstrak Pautan</button>
+        <div style="display:flex; gap:8px;">
+          <button class="btn-action" id="btnCheckSms" style="flex:2;">Analisis Mesej &amp; Ekstrak Pautan</button>
+          <button class="btn-action" id="btnPasteSms" style="flex:1;">📋 Tampal &amp; Imbas</button>
+        </div>
         <div class="log-box" id="smsLogBox"></div>
       </div>
     </div>
